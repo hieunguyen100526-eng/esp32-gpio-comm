@@ -1,0 +1,11 @@
+# Chạy cả 2 nhân Xtensa LX6 ở xung nhịp tối đa 240 MHz (1 chu kỳ = 4.167 ns)
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# Bật tối ưu hóa hiệu năng biên dịch (-O2) cho bit-banging thanh ghi tốc độ cao
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Tick FreeRTOS 1000 Hz (1 ms/tick) để phản hồi nhanh và tránh nghẽn Idle/Watchdog
+CONFIG_FREERTOS_HZ=1000
+
+# Tăng kích thước stack main task cho tiện ích benchmark và hiển thị bảng thống kê
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

@@ -1,0 +1,15 @@
+# Bỏ qua thư mục biên dịch nặng (~150MB) và chứa đường dẫn riêng của từng máy
+build/
+managed_components/
+
+# Bỏ qua file sdkconfig tự sinh (giữ lại sdkconfig.defaults để cả nhóm dùng chung cấu hình 240MHz)
+sdkconfig
+sdkconfig.old
+
+# Bỏ qua đường dẫn trình biên dịch cục bộ riêng từng máy tính
+.vscode/
+.clangd
+.cache/
+*.pyc
+.DS_Store
+Thumbs.db
