@@ -45,16 +45,22 @@ for (int bit = 0; bit < 8; bit += 2) {
 ```
 - **Giải thích**: Mỗi vòng lặp đi bước nhảy `bit += 2`, truyền được **2 bit chỉ với 1 lần lên và 1 lần xuống của dây `CLK`** (**Double Data Rate - DDR**). Nhờ đó 1 byte (8 bit) chỉ tốn đúng **4 xung `CLK`**, tăng gấp đôi tốc độ truyền trên cùng một sợi dây.
 
-#### 3. Lọc nhiễu đa số 3 mẫu cho dây dài (`rx_get_data_filtered` trong `gpio_phy.c`)
+#### 3. Lọc nhiễu đa số 3 mẫu trên cả `CLK` và `DATA` cho dây dài (`gpio_phy.c`)
 ```c
-int d0 = rx_get_data();
-delay_cycles(10);
-int d1 = rx_get_data();
-delay_cycles(10);
+/* Lọc DATA: Lấy 3 mẫu cách nhau 20 chu kỳ (~83 ns) bầu chọn đa số >= 2/3 */
+int d0 = rx_get_data(); delay_cycles(20);
+int d1 = rx_get_data(); delay_cycles(20);
 int d2 = rx_get_data();
 return (d0 + d1 + d2 >= 2) ? 1 : 0;
+
+/* Lọc sườn CLK trong rx_wait_clk(): Chờ 16 chu kỳ qua vùng dội sóng (ringing) rồi lấy 3 mẫu đa số */
+delay_cycles(16);
+int c0 = (rx_get_clk() == target_level); delay_cycles(12);
+int c1 = (rx_get_clk() == target_level); delay_cycles(12);
+int c2 = (rx_get_clk() == target_level);
+if (c0 + c1 + c2 >= 2) return true;
 ```
-- **Giải thích**: Ở các mức cấu hình dây dài (`P0, P1, P2`), `filter_noise = true`. Phía thu đọc liên tiếp 3 lần cách nhau ~40 ns; nếu từ 2 lần trở lên đọc ra `1` thì kết luận bit là `1` (bỏ qua được gai nhiễu bất chợt trên dây dài). Ở dây ngắn (`P3, P4`), `filter_noise = false` nên chỉ đọc 1 lần để đạt tốc độ cao **~2.5 – 3.3 Mbps**.
+- **Giải thích**: Ở các mức cấu hình dây dài (`P0, P1, P2`), `filter_noise = true` được áp dụng đồng bộ cho **cả khung dữ liệu lẫn byte phản hồi `ACK`** (và tốc độ xung `ACK` cũng tự giãn chậm theo `setup + hold` của Profile). Nếu có gai nhiễu dội sóng ngắn trên dây dài, bộ biểu quyết đa số 3 mẫu lọc sạch hoàn toàn. Ở dây ngắn (`P3, P4`), `filter_noise = false` nên chỉ đọc 1 lần để đạt tốc độ cao **~2.5 – 3.3 Mbps**.
 
 #### 4. Tự động đo dây & thích nghi (`tx_run_link_training` & `tx_task` trong `gpio_link.c`)
 - **Khi mới bật nguồn hoặc vừa cắm dây lại**: `tx_run_link_training()` thử lần lượt từ `P0` (chậm nhất ~200 kbps) lên `P4` (nhanh nhất ~3.3 Mbps), mỗi mức bắn thử 4 khung mẫu `0xAA, 0x55, 0x01, 0xFE`. Mức cao nhất đạt **4/4 khung đúng CRC-32** sẽ được chọn làm tốc độ chạy chính thức.

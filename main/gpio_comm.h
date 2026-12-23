@@ -129,5 +129,6 @@ esp_err_t    comm_recv_message(uint8_t *buffer, size_t max_length, size_t *out_l
 
 void         comm_trigger_retrain(void);
 void         comm_set_auto_adapt(bool enable, uint8_t locked_profile);
+void         comm_clear_queues(void);
 void         comm_reset_stats(void);
 void         comm_get_stats(comm_stats_t *out_stats);

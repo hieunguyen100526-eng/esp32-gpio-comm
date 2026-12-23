@@ -29,7 +29,7 @@ static void print_menu(void)
     printf("  Dau day: [Day 1 CLK: GPIO 18 <-> 19]  |  [Day 2 DATA: GPIO 21 <-> 22]\n");
     printf("  [1] Bat/Tat truyen lien tuc (Demo rut/cam day & tu thich nghi day dai/ngan)\n");
     printf("  [2] Do lai chat luong day & In bang 5 muc toc do (P0..P4)\n");
-    printf("  [3] Chay Benchmark Bao Cao (Do Goodput & Kiem tra chinh xac 100%%)\n");
+    printf("  [3] Chay Benchmark Bao Cao (Do Wall Goodput, PHY Goodput & Chinh xac 100%%)\n");
     printf("  [4] Truyen thu tu \"hust\" & Go chuoi bat ky tu ban phim\n");
     printf("  [a] Che do Tu Thich Nghi (Auto)   |   [p] Khoa cung Profile de doi chung\n");
     printf("=============================================================================\n\n");
@@ -56,14 +56,21 @@ static void print_profile_table(void)
     printf("+----+----------------+----------+------+---------+---------------+---------+\n\n");
 }
 
-/* [Phím 3] Đo tốc độ Goodput và kiểm tra đúng 100% nội dung nhị phân cho Báo cáo */
+/* [Phím 3] Đo song song cả Wall-Clock Goodput (thực tế toàn hệ thống) và PHY Goodput (trên dây) */
 static void run_report_benchmark(void)
 {
+    comm_stats_t check_st;
+    comm_get_stats(&check_st);
+    if (!check_st.link_connected) {
+        printf("\n[LOI] Chua cam day GPIO 18<->19 va 21<->22! Hay cam day truoc khi chay Benchmark.\n\n");
+        return;
+    }
+
     const size_t sizes[]  = { 4, 64, 256, 1024, 4096 };
     const int    counts[] = { 100, 100, 80, 40, 20 };
 
-    printf("\n| Kich thuoc goi | Tong du lieu | Profile | Goodput Day (kbps) | Retry | Do chinh xac |\n");
-    printf("|----------------|--------------|---------|--------------------|-------|--------------|\n");
+    printf("\n| Kich thuoc | Tong Data | Profile | Wall Goodput (kbps) | PHY Goodput (kbps) | Retry | Chinh xac |\n");
+    printf("|------------|-----------|---------|---------------------|--------------------|-------|-----------|\n");
 
     for (int c = 0; c < 5; c++) {
         size_t sz = sizes[c];
@@ -71,6 +78,8 @@ static void run_report_benchmark(void)
         bool ok   = true;
 
         comm_reset_stats();
+        int64_t t_wall_start = esp_timer_get_time();
+
         for (int m = 0; m < cnt; m++) {
             fill_test_binary(s_tx_buf, sz, (uint32_t)m);
             size_t rx_len = 0;
@@ -82,14 +91,20 @@ static void run_report_benchmark(void)
             }
         }
 
+        int64_t wall_us = esp_timer_get_time() - t_wall_start;
         comm_stats_t st;
         comm_get_stats(&st);
-        uint32_t goodput_kbps = (st.total_active_time_us > 0)
+
+        uint64_t total_bytes = (uint64_t)sz * (uint64_t)cnt;
+        uint32_t wall_kbps = (wall_us > 0 && ok)
+            ? (uint32_t)((total_bytes * 8000ULL) / (uint64_t)wall_us) : 0;
+        uint32_t phy_kbps = (st.total_active_time_us > 0 && ok)
             ? (uint32_t)((st.total_payload_bytes * 8000ULL) / st.total_active_time_us) : 0;
 
-        printf("| %12u B | %10u B |   P%u    | %15lu    | %5lu | %-12s |\n",
-               (unsigned)sz, (unsigned)(sz * cnt), st.current_profile,
-               (unsigned long)goodput_kbps, (unsigned long)st.frames_retried,
+        printf("| %8u B | %7u B |   P%u    | %16lu    | %15lu    | %5lu | %-9s |\n",
+               (unsigned)sz, (unsigned)total_bytes, st.current_profile,
+               (unsigned long)wall_kbps, (unsigned long)phy_kbps,
+               (unsigned long)st.frames_retried,
                ok ? "100% DUNG" : "LOI!");
     }
     printf("\n");
@@ -98,30 +113,45 @@ static void run_report_benchmark(void)
 /* [Phím 4] Truyền thử từ "hust" và cho phép gõ chuỗi bất kỳ từ bàn phím */
 static void run_string_demo(void)
 {
+    comm_stats_t check_st;
+    comm_get_stats(&check_st);
+    if (!check_st.link_connected) {
+        printf("\n[LOI] Chua cam day GPIO! Vui long cam day truoc khi test truyen chuoi.\n\n");
+        return;
+    }
+
     const char *word = "hust";
     size_t rx_len = 0;
 
     comm_reset_stats();
+    int64_t t0 = esp_timer_get_time();
     if (comm_send_message((const uint8_t *)word, 4, 2000) == ESP_OK &&
         comm_recv_message(s_rx_buf, sizeof(s_rx_buf) - 1, &rx_len, 2000) == ESP_OK) {
+        int64_t e2e_us = esp_timer_get_time() - t0;
         s_rx_buf[rx_len] = '\0';
         comm_stats_t st;
         comm_get_stats(&st);
-        printf("\n[TEST \"hust\"] Tx Core 1 gui \"hust\" -> Rx Core 0 nhan: \"%s\" (%u bytes, thoi gian day: %lu us)\n",
-               (char *)s_rx_buf, (unsigned)rx_len, (unsigned long)st.total_active_time_us);
+        printf("\n[TEST \"hust\"] Tx Core 1 gui \"hust\" -> Rx Core 0 nhan: \"%s\" (%u B | Day: %lu us | Toan cuc: %ld us)\n",
+               (char *)s_rx_buf, (unsigned)rx_len,
+               (unsigned long)st.total_active_time_us, (long)e2e_us);
     }
 
     printf("Go chuoi bat ky roi nhan ENTER de truyen thu (hoac ENTER trong de bo qua): ");
     fflush(stdout);
 
-    char line[128];
+    char line[256];
     size_t len = 0;
     int64_t deadline = esp_timer_get_time() + 12000000LL;
     while (esp_timer_get_time() < deadline) {
         int c = getchar();
         if (c == EOF) { vTaskDelay(pdMS_TO_TICKS(15)); continue; }
+        deadline = esp_timer_get_time() + 15000000LL;
         if (c == '\r' || c == '\n') { printf("\n"); break; }
-        if (c >= 32 && c < 127 && len + 1 < sizeof(line)) {
+        if ((c == 0x08 || c == 0x7F) && len > 0) {
+            len--;
+            printf("\b \b");
+            fflush(stdout);
+        } else if (c >= 32 && c < 127 && len + 1 < sizeof(line)) {
             line[len++] = (char)c;
             putchar(c);
             fflush(stdout);
@@ -139,19 +169,31 @@ static void run_string_demo(void)
     }
 }
 
+/* Dọn gói Live Demo đang dở (nếu có) trước khi chạy lệnh Menu khác */
+static void finish_or_cancel_live_packet(bool *io_waiting_rx)
+{
+    if (!(*io_waiting_rx)) return;
+    size_t rx_len = 0;
+    if (comm_recv_message(s_rx_buf, sizeof(s_rx_buf), &rx_len, 120) != ESP_OK) {
+        comm_clear_queues();
+    }
+    *io_waiting_rx = false;
+}
+
 void app_main(void)
 {
-    /* Đọc bàn phím không chặn để vừa chạy Live Demo vừa bấm phím menu được */
+    /* Đọc bàn phím không chặn để vừa chạy Live Demo vừa bấm phím menu mượt mà */
     int flags = fcntl(fileno(stdin), F_GETFL, 0);
     if (flags >= 0) fcntl(fileno(stdin), F_SETFL, flags | O_NONBLOCK);
 
     comm_start();
-    vTaskDelay(pdMS_TO_TICKS(600)); /* Đợi Link Training đầu tiên hoàn tất */
+    vTaskDelay(pdMS_TO_TICKS(600));
 
     print_menu();
     print_profile_table();
 
     bool     live_demo   = true;
+    bool     waiting_rx  = false;
     uint32_t packet_seq  = 0;
     uint32_t verified_ok = 0;
     uint32_t verify_err  = 0;
@@ -162,14 +204,18 @@ void app_main(void)
         int key = getchar();
         if (key == '1') {
             live_demo = !live_demo;
+            if (!live_demo) finish_or_cancel_live_packet(&waiting_rx);
             printf("\n[MENU] Truyen lien tuc: %s\n", live_demo ? "BAT" : "TAM DUNG");
         } else if (key == '2') {
+            finish_or_cancel_live_packet(&waiting_rx);
             comm_trigger_retrain();
             vTaskDelay(pdMS_TO_TICKS(500));
             print_profile_table();
         } else if (key == '3') {
+            finish_or_cancel_live_packet(&waiting_rx);
             run_report_benchmark();
         } else if (key == '4') {
+            finish_or_cancel_live_packet(&waiting_rx);
             run_string_demo();
         } else if (key == 'a' || key == 'A') {
             comm_set_auto_adapt(true, 0);
@@ -182,30 +228,29 @@ void app_main(void)
             print_menu();
         }
 
-        /* Chế độ truyền liên tục để demo rút/cắm dây & đổi chiều dài dây trực tiếp */
+        /* Chế độ truyền liên tục KHÔNG CHẶN BÀN PHÍM (kể cả khi đang rút hẳn dây ra ngoài!) */
         if (live_demo) {
             comm_stats_t st;
             comm_get_stats(&st);
 
-            if (st.link_connected) {
-                fill_test_binary(s_tx_buf, 2048, packet_seq);
-                if (comm_send_message(s_tx_buf, 2048, 500) == ESP_OK) {
-                    /* Chờ nhận đủ gói 2048B (kể cả khi bị rút dây giữa chừng rồi cắm lại!) */
-                    size_t rx_len = 0;
-                    while (comm_recv_message(s_rx_buf, sizeof(s_rx_buf), &rx_len, 250) != ESP_OK) {
-                        comm_get_stats(&st);
-                        if (esp_timer_get_time() - last_print >= 1500000LL) {
-                            last_print = esp_timer_get_time();
-                            printf("[LIVE] MAT_DAY!   | Dang giu nguyen goi #%lu cho cam day lai...\n",
-                                   (unsigned long)packet_seq);
-                        }
+            if (!waiting_rx) {
+                if (st.link_connected) {
+                    fill_test_binary(s_tx_buf, 2048, packet_seq);
+                    if (comm_send_message(s_tx_buf, 2048, 50) == ESP_OK) {
+                        waiting_rx = true;
                     }
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                }
+            } else {
+                /* Mỗi vòng chỉ chờ tối đa 30 ms rồi thoát ra quét bàn phím getchar() ngay */
+                size_t rx_len = 0;
+                if (comm_recv_message(s_rx_buf, sizeof(s_rx_buf), &rx_len, 30) == ESP_OK) {
                     if (rx_len == 2048 && memcmp(s_tx_buf, s_rx_buf, 2048) == 0) verified_ok++;
                     else verify_err++;
                     packet_seq++;
+                    waiting_rx = false;
                 }
-            } else {
-                vTaskDelay(pdMS_TO_TICKS(50));
             }
 
             if (esp_timer_get_time() - last_print >= 1500000LL) {

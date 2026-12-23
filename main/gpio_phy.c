@@ -10,7 +10,7 @@ const DRAM_ATTR speed_profile_t g_profiles[NUM_PROFILES] = {
     /* ID, Tên,          Setup, Hold, LọcNhiễu, DòngLái,          MTU  */
     { 0, "P0_SAFE_200K",  450,   500, true,     GPIO_DRIVE_CAP_1,  64 },
     { 1, "P1_LONG_550K",  180,   220, true,     GPIO_DRIVE_CAP_1, 128 },
-    { 2, "P2_MED_1.1M",    80,   110, true,     GPIO_DRIVE_CAP_1, 256 },
+    { 2, "P2_MED_1.1M",    90,   130, true,     GPIO_DRIVE_CAP_1, 256 },
     { 3, "P3_FAST_2.1M",   35,    65, false,    GPIO_DRIVE_CAP_2, 512 },
     { 4, "P4_TURBO_3.3M",  15,    45, false,    GPIO_DRIVE_CAP_2, 512 }
 };
@@ -19,7 +19,7 @@ static portMUX_TYPE s_tx_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_rx_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* ============================================================================
- * 1. CÁC HÀM ĐỌC / GHI THANH GHI GPIO NGẮN GỌN, DỄ HIỂU
+ * 1. CÁC HÀM ĐỌC / GHI THANH GHI GPIO & LỌC NHIỄU ĐA MẪU
  * ============================================================================ */
 static inline void delay_cycles(uint32_t cycles)
 {
@@ -41,30 +41,74 @@ static inline void rx_set_data(int level)     { if (level) GPIO.out_w1ts = RX_DA
 static inline void rx_data_mode_output(void)  { GPIO.enable_w1ts = RX_DATA_MASK; }
 static inline void rx_data_mode_input(void)   { GPIO.out_w1ts = RX_DATA_MASK; delay_cycles(6); GPIO.enable_w1tc = RX_DATA_MASK; }
 
-/* Đọc dây DATA 3 lần lấy đa số (2/3) để lọc nhiễu cho dây dài */
+/* Đọc dây DATA 3 lần cách nhau 20 chu kỳ (~83 ns) lấy đa số (2/3) chống nhiễu ringing dây dài */
+static inline int tx_get_data_filtered(void)
+{
+    int d0 = tx_get_data();
+    delay_cycles(20);
+    int d1 = tx_get_data();
+    delay_cycles(20);
+    int d2 = tx_get_data();
+    return (d0 + d1 + d2 >= 2) ? 1 : 0;
+}
+
 static inline int rx_get_data_filtered(void)
 {
     int d0 = rx_get_data();
-    delay_cycles(10);
+    delay_cycles(20);
     int d1 = rx_get_data();
-    delay_cycles(10);
+    delay_cycles(20);
     int d2 = rx_get_data();
     return (d0 + d1 + d2 >= 2) ? 1 : 0;
 }
 
-/* Chờ dây CLK đạt mức 0 hoặc 1 (có đếm giới hạn chống treo khi tuột dây) */
+/* Chờ dây CLK đạt mức target_level (0 hoặc 1).
+ * Khi filter_noise = true (dây dài): sau khi thấy cạnh xung, chờ 16 chu kỳ (~67 ns) qua vùng
+ * dội sóng rồi lấy 3 mẫu cách nhau 12 chu kỳ (~50 ns) bầu chọn đa số >= 2/3 để lọc gai nhiễu giả. */
 static inline bool rx_wait_clk(int target_level, bool filter_noise)
 {
-    uint32_t limit = 15000U;
-    while (rx_get_clk() != target_level) {
-        if (--limit == 0) return false;
-    }
-    if (filter_noise) {
+    uint32_t limit = 25000U;
+    for (;;) {
         while (rx_get_clk() != target_level) {
             if (--limit == 0) return false;
         }
+        if (!filter_noise) {
+            return true;
+        }
+        delay_cycles(16);
+        int c0 = (rx_get_clk() == target_level);
+        delay_cycles(12);
+        int c1 = (rx_get_clk() == target_level);
+        delay_cycles(12);
+        int c2 = (rx_get_clk() == target_level);
+        if (c0 + c1 + c2 >= 2) {
+            return true;
+        }
+        if (--limit == 0) return false;
     }
-    return true;
+}
+
+/* Khi khung bị lỗi giữa chừng (như sai CRC-8 ở Header), Rx giữ chân DATA ở Input và đợi Tx
+ * phát nốt toàn bộ phần Payload còn lại rồi mới quay lại chờ RTS -> Chống xung đột Push-Pull 100%! */
+static void rx_wait_until_tx_finishes(void)
+{
+    rx_data_mode_input();
+    uint32_t t_begin = esp_cpu_get_cycle_count();
+    uint32_t t_low   = t_begin;
+    uint32_t t_high  = t_begin;
+
+    while ((uint32_t)(esp_cpu_get_cycle_count() - t_begin) < US_TO_CYCLES(25000)) {
+        uint32_t now = esp_cpu_get_cycle_count();
+        if (rx_get_clk() == 0) {
+            t_high = now;
+            /* CLK nằm yên ở 0 suốt 180 us -> Tx đã phát xong Payload và hết giờ chờ ACK */
+            if ((uint32_t)(now - t_low) >= US_TO_CYCLES(180)) break;
+        } else {
+            t_low = now;
+            /* CLK giữ yên ở 1 suốt 40 us -> Tx đã sang xung RTS mới hoặc SYNC_BREAK (DATA ở Hi-Z) */
+            if ((uint32_t)(now - t_high) >= US_TO_CYCLES(40)) break;
+        }
+    }
 }
 
 /* ============================================================================
@@ -175,6 +219,8 @@ phy_status_t IRAM_ATTR phy_tx_send_frame(uint8_t profile_id,
                                          uint8_t *out_ack_code,
                                          uint32_t *out_duration_us)
 {
+    /* Bấm giờ từ đầu hàm để tính đủ cả thời gian tính CRC-32, bắt tay RTS/CTS, truyền khung & ACK */
+    uint32_t t_total_start = esp_cpu_get_cycle_count();
     const speed_profile_t *prof = &g_profiles[profile_id];
     uint32_t crc32 = (header->payload_len > 0) ? esp_rom_crc32_le(0, payload, header->payload_len) : 0;
 
@@ -186,13 +232,13 @@ phy_status_t IRAM_ATTR phy_tx_send_frame(uint8_t profile_id,
         if ((uint32_t)(esp_cpu_get_cycle_count() - t_wait) > US_TO_CYCLES(3000)) {
             tx_set_clk(0);
             delay_cycles(US_TO_CYCLES(20));
+            *out_duration_us = (uint32_t)(esp_cpu_get_cycle_count() - t_total_start) / CPU_CYCLES_PER_US;
             return PHY_TIMEOUT;
         }
     }
 
     /* Bước 2: Rx đã sẵn sàng -> Khóa ngắt ngắn hạn và phát dữ liệu DDR */
     portENTER_CRITICAL(&s_tx_mux);
-    uint32_t t_start = esp_cpu_get_cycle_count();
 
     tx_set_clk(0);
     delay_cycles(US_TO_CYCLES(2)); /* Đợi Rx nhả dây DATA về Input */
@@ -206,27 +252,39 @@ phy_status_t IRAM_ATTR phy_tx_send_frame(uint8_t profile_id,
         send_bytes_ddr((const uint8_t *)&crc32, sizeof(crc32), prof->setup_cycles, prof->hold_cycles);
     }
 
-    /* Bước 3: Nhả dây DATA sang Input để đọc 1 byte ACK từ Rx */
+    /* Bước 3: Nhả dây DATA sang Input để đọc 1 byte ACK từ Rx.
+     * Tốc độ xung ACK và chế độ lọc nhiễu tự động co giãn theo Profile của dây dài/ngắn! */
     tx_data_mode_input();
     uint32_t t_ack = esp_cpu_get_cycle_count();
     while (tx_get_data() != 0) {
-        if ((uint32_t)(esp_cpu_get_cycle_count() - t_ack) > US_TO_CYCLES(80)) {
+        if ((uint32_t)(esp_cpu_get_cycle_count() - t_ack) > US_TO_CYCLES(140)) {
             portEXIT_CRITICAL(&s_tx_mux);
+            *out_duration_us = (uint32_t)(esp_cpu_get_cycle_count() - t_total_start) / CPU_CYCLES_PER_US;
             return PHY_TIMEOUT;
         }
     }
 
+    uint32_t ack_cyc = prof->setup_cycles + prof->hold_cycles;
+    if (prof->filter_noise && ack_cyc < 260U) ack_cyc = 260U;
+    if (!prof->filter_noise && ack_cyc < 150U) ack_cyc = 150U;
+
     uint8_t ack = 0;
-    delay_cycles(120);
+    delay_cycles(ack_cyc);
     for (int bit = 0; bit < 8; bit += 2) {
-        tx_set_clk(1); delay_cycles(120); ack |= (uint8_t)(tx_get_data() << bit);
-        tx_set_clk(0); delay_cycles(120); ack |= (uint8_t)(tx_get_data() << (bit + 1));
+        tx_set_clk(1);
+        delay_cycles(ack_cyc);
+        int b_even = prof->filter_noise ? tx_get_data_filtered() : tx_get_data();
+        ack |= (uint8_t)(b_even << bit);
+
+        tx_set_clk(0);
+        delay_cycles(ack_cyc);
+        int b_odd = prof->filter_noise ? tx_get_data_filtered() : tx_get_data();
+        ack |= (uint8_t)(b_odd << (bit + 1));
     }
-    tx_set_clk(1); delay_cycles(120); tx_set_clk(0);
+    tx_set_clk(1); delay_cycles(ack_cyc); tx_set_clk(0);
 
-    *out_duration_us = (uint32_t)(esp_cpu_get_cycle_count() - t_start) / CPU_CYCLES_PER_US;
     portEXIT_CRITICAL(&s_tx_mux);
-
+    *out_duration_us = (uint32_t)(esp_cpu_get_cycle_count() - t_total_start) / CPU_CYCLES_PER_US;
     *out_ack_code = ack;
     return PHY_OK;
 }
@@ -272,6 +330,7 @@ phy_status_t IRAM_ATTR phy_rx_recv_frame(uint8_t rx_profile_id,
     /* Bước 3: Thu 8 byte Header và kiểm tra Magic + CRC-8 */
     if (!recv_bytes_ddr((uint8_t *)out_header, sizeof(frame_header_t), filter)) {
         portEXIT_CRITICAL(&s_rx_mux);
+        rx_wait_until_tx_finishes();
         return PHY_TIMEOUT;
     }
 
@@ -280,7 +339,8 @@ phy_status_t IRAM_ATTR phy_rx_recv_frame(uint8_t rx_profile_id,
         out_header->payload_len > MAX_PAYLOAD_BYTES ||
         calc_crc8 != out_header->header_crc8) {
         portEXIT_CRITICAL(&s_rx_mux);
-        delay_cycles(US_TO_CYCLES(50));
+        /* Đợi Tx phát xong toàn bộ Payload rồi mới quay lại chờ RTS để tránh xung đột DATA */
+        rx_wait_until_tx_finishes();
         return PHY_CRC_ERROR;
     }
 
@@ -291,6 +351,7 @@ phy_status_t IRAM_ATTR phy_rx_recv_frame(uint8_t rx_profile_id,
         if (!recv_bytes_ddr(out_payload, out_header->payload_len, filter) ||
             !recv_bytes_ddr((uint8_t *)&rx_crc32, sizeof(rx_crc32), filter)) {
             portEXIT_CRITICAL(&s_rx_mux);
+            rx_wait_until_tx_finishes();
             return PHY_TIMEOUT;
         }
         uint32_t calc_crc32 = esp_rom_crc32_le(0, out_payload, out_header->payload_len);
@@ -301,20 +362,20 @@ phy_status_t IRAM_ATTR phy_rx_recv_frame(uint8_t rx_profile_id,
         }
     }
 
-    /* Bước 5: Đảo chiều dây DATA gửi 1 byte ACK về cho Tx */
-    delay_cycles(US_TO_CYCLES(2));
+    /* Bước 5: Đảo chiều dây DATA gửi 1 byte ACK về cho Tx (có bật lọc nhiễu CLK khi dây dài) */
+    delay_cycles(US_TO_CYCLES(filter ? 4 : 2));
     rx_set_data(0);
     rx_data_mode_output();
 
     for (int bit = 0; bit < 8; bit += 2) {
-        if (!rx_wait_clk(1, false)) break;
+        if (!rx_wait_clk(1, filter)) break;
         rx_set_data((ack_to_send >> bit) & 1);
-        if (!rx_wait_clk(0, false)) break;
+        if (!rx_wait_clk(0, filter)) break;
         rx_set_data((ack_to_send >> (bit + 1)) & 1);
     }
-    if (rx_wait_clk(1, false)) {
+    if (rx_wait_clk(1, filter)) {
         rx_data_mode_input();
-        rx_wait_clk(0, false);
+        rx_wait_clk(0, filter);
     } else {
         rx_data_mode_input();
     }
