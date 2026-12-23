@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include "freertos/FreeRTOS.h"
@@ -7,11 +8,31 @@
 #include "esp_timer.h"
 #include "gpio_comm.h"
 
-static uint8_t s_tx_buf[MAX_MESSAGE_BYTES];
-static uint8_t s_rx_buf[MAX_MESSAGE_BYTES];
+/* ============================================================================
+ * 1. OOP: ĐỐI TƯỢNG ĐIỀU KHIỂN ỨNG DỤNG & BẢNG ĐIỀU PHỐI LỆNH (COMMAND TABLE)
+ * ============================================================================ */
+typedef struct {
+    bool     live;
+    bool     waiting_rx;
+    uint32_t seq;
+    uint32_t ok_cnt;
+    uint32_t err_cnt;
+    uint8_t  locked_prof;
+    uint8_t  tx_buf[MAX_MESSAGE_BYTES];
+    uint8_t  rx_buf[MAX_MESSAGE_BYTES];
+} app_ctrl_t;
 
-/* Tạo mảng dữ liệu nhị phân bất kỳ (gồm cả 0x00, 0xFF, 0xA5 và các byte biến thiên) */
-static void fill_test_binary(uint8_t *buf, size_t len, uint32_t seed)
+typedef struct {
+    char        key;
+    const char *desc;
+    void      (*handler)(app_ctrl_t *app);
+} cmd_entry_t;
+
+static app_ctrl_t s_app = {
+    .live = true
+};
+
+static void fill_binary(uint8_t *buf, size_t len, uint32_t seed)
 {
     for (size_t i = 0; i < len; i++) {
         buf[i] = (uint8_t)((i * 37U + seed * 13U) & 0xFFU);
@@ -19,134 +40,176 @@ static void fill_test_binary(uint8_t *buf, size_t len, uint32_t seed)
     if (len >= 4) {
         buf[0] = 0x00;
         buf[1] = 0xFF;
-        buf[2] = FRAME_MAGIC_BYTE; /* 0xA5: Chứng minh truyền được byte trùng mã Magic */
+        buf[2] = FRAME_MAGIC_BYTE;
     }
 }
 
-static void print_menu(void)
+static void app_cancel_pending(app_ctrl_t *app)
 {
-    printf("\n==================== MENU DIEU KHIEN (ESP32 2-WIRE GPIO) ====================\n");
-    printf("  Dau day: [Day 1 CLK: GPIO 18 <-> 19]  |  [Day 2 DATA: GPIO 21 <-> 22]\n");
-    printf("  [1] Bat/Tat truyen lien tuc (Demo rut/cam day & tu thich nghi day dai/ngan)\n");
-    printf("  [2] Do lai chat luong day & In bang 5 muc toc do (P0..P4)\n");
-    printf("  [3] Chay Benchmark Bao Cao (Do Wall Goodput, PHY Goodput & Chinh xac 100%%)\n");
-    printf("  [4] Truyen thu tu \"hust\" & Go chuoi bat ky tu ban phim\n");
-    printf("  [a] Che do Tu Thich Nghi (Auto)   |   [p] Khoa cung Profile de doi chung\n");
-    printf("=============================================================================\n\n");
+    size_t rlen = 0;
+    if (app->waiting_rx) {
+        if (comm_recv_message(app->rx_buf, sizeof(app->rx_buf), &rlen, 100) != ESP_OK) {
+            comm_clear_queues();
+        }
+        app->waiting_rx = false;
+    }
 }
 
 static void print_profile_table(void)
 {
+    static const char * const res_str[] = { "SKIP", "PASS", "FAIL" };
     comm_stats_t st;
     comm_get_stats(&st);
 
-    printf("\n+----+----------------+----------+------+---------+---------------+---------+\n");
-    printf("| ID | Ten Cau Hinh   | LocNhieu | MTU  | Ket Qua | Toc Do (kbps) | DangDung|\n");
-    printf("+----+----------------+----------+------+---------+---------------+---------+\n");
+    printf("\n| ID | Cau Hinh       | LocNhieu | MTU  | KetQua | TocDo(kbps) | Chon |\n");
+    printf("|----|----------------|----------|------|--------|-------------|------|\n");
+
     for (uint8_t p = 0; p < NUM_PROFILES; p++) {
-        printf("| P%u | %-14s | %-8s | %4u | %-7s | %10lu    | %-7s |\n",
+        printf("| P%u | %-14s | %-8s | %4u | %-6s | %9lu   | %-4s |\n",
                p,
                g_profiles[p].name,
                g_profiles[p].filter_noise ? "BAT" : "TAT",
                g_profiles[p].mtu_bytes,
-               st.profile_test_pass[p] ? "PASS" : "FAIL",
+               res_str[st.profile_test_res[p]],
                (unsigned long)st.profile_test_kbps[p],
-               (p == st.current_profile) ? "  <--  " : "");
+               (p == st.current_profile) ? "<--" : "");
     }
-    printf("+----+----------------+----------+------+---------+---------------+---------+\n\n");
+    printf("\n");
 }
 
-/* [Phím 3] Đo song song cả Wall-Clock Goodput (thực tế toàn hệ thống) và PHY Goodput (trên dây) */
-static void run_report_benchmark(void)
+/* ============================================================================
+ * 2. CÁC PHƯƠNG THỨC XỬ LÝ LỆNH MENU
+ * ============================================================================ */
+static void cmd_toggle_live(app_ctrl_t *app)
 {
-    comm_stats_t check_st;
-    comm_get_stats(&check_st);
-    if (!check_st.link_connected) {
-        printf("\n[LOI] Chua cam day GPIO 18<->19 va 21<->22! Hay cam day truoc khi chay Benchmark.\n\n");
+    app->live = !app->live;
+    if (!app->live) {
+        app_cancel_pending(app);
+    }
+    printf("[LIVE] %s\n", app->live ? "BAT" : "DUNG");
+}
+
+static void cmd_scan_profiles(app_ctrl_t *app)
+{
+    app_cancel_pending(app);
+    comm_trigger_retrain(true);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    print_profile_table();
+}
+
+static void cmd_benchmark(app_ctrl_t *app)
+{
+    app_cancel_pending(app);
+
+    comm_stats_t st;
+    comm_get_stats(&st);
+    if (!st.link_connected) {
+        printf("[LOI] Chua cam day GPIO!\n");
         return;
     }
 
-    const size_t sizes[]  = { 4, 64, 256, 1024, 4096 };
-    const int    counts[] = { 100, 100, 80, 40, 20 };
+    static const struct {
+        size_t sz;
+        int    cnt;
+    } cases[] = {
+        {    4, 100 },
+        {   64, 100 },
+        {  256,  80 },
+        { 1024,  40 },
+        { 4096,  20 }
+    };
 
-    printf("\n| Kich thuoc | Tong Data | Profile | Wall Goodput (kbps) | PHY Goodput (kbps) | Retry | Chinh xac |\n");
-    printf("|------------|-----------|---------|---------------------|--------------------|-------|-----------|\n");
+    printf("\n| Goi (B) | Tong (B) | Prof | Wall Goodput(kbps) | PHY Goodput(kbps) | Retry | Ket Qua |\n");
+    printf("|---------|----------|------|--------------------|-------------------|-------|---------|\n");
 
-    for (int c = 0; c < 5; c++) {
-        size_t sz = sizes[c];
-        int cnt   = counts[c];
-        bool ok   = true;
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        size_t sz  = cases[c].sz;
+        int    cnt = cases[c].cnt;
+        bool   ok  = true;
 
         comm_reset_stats();
-        int64_t t_wall_start = esp_timer_get_time();
+        int64_t t0 = esp_timer_get_time();
 
         for (int m = 0; m < cnt; m++) {
-            fill_test_binary(s_tx_buf, sz, (uint32_t)m);
-            size_t rx_len = 0;
-            if (comm_send_message(s_tx_buf, sz, 3000) != ESP_OK ||
-                comm_recv_message(s_rx_buf, sizeof(s_rx_buf), &rx_len, 3000) != ESP_OK ||
-                rx_len != sz || memcmp(s_tx_buf, s_rx_buf, sz) != 0) {
+            size_t rlen = 0;
+            fill_binary(app->tx_buf, sz, (uint32_t)m);
+
+            if (comm_send_message(app->tx_buf, sz, 3000) != ESP_OK ||
+                comm_recv_message(app->rx_buf, sizeof(app->rx_buf), &rlen, 3000) != ESP_OK ||
+                rlen != sz ||
+                memcmp(app->tx_buf, app->rx_buf, sz) != 0) {
                 ok = false;
                 break;
             }
         }
 
-        int64_t wall_us = esp_timer_get_time() - t_wall_start;
-        comm_stats_t st;
+        int64_t wall_us = esp_timer_get_time() - t0;
         comm_get_stats(&st);
 
-        uint64_t total_bytes = (uint64_t)sz * (uint64_t)cnt;
-        uint32_t wall_kbps = (wall_us > 0 && ok)
-            ? (uint32_t)((total_bytes * 8000ULL) / (uint64_t)wall_us) : 0;
-        uint32_t phy_kbps = (st.total_active_time_us > 0 && ok)
+        uint32_t w_kbps = (wall_us > 0 && ok)
+            ? (uint32_t)(((uint64_t)sz * cnt * 8000ULL) / (uint64_t)wall_us) : 0;
+        uint32_t p_kbps = (st.total_active_time_us > 0 && ok)
             ? (uint32_t)((st.total_payload_bytes * 8000ULL) / st.total_active_time_us) : 0;
 
-        printf("| %8u B | %7u B |   P%u    | %16lu    | %15lu    | %5lu | %-9s |\n",
-               (unsigned)sz, (unsigned)total_bytes, st.current_profile,
-               (unsigned long)wall_kbps, (unsigned long)phy_kbps,
+        printf("| %7u | %8u |  P%u  | %16lu   | %15lu   | %5lu | %-7s |\n",
+               (unsigned)sz,
+               (unsigned)(sz * cnt),
+               st.current_profile,
+               (unsigned long)w_kbps,
+               (unsigned long)p_kbps,
                (unsigned long)st.frames_retried,
-               ok ? "100% DUNG" : "LOI!");
+               ok ? "100% OK" : "LOI!");
     }
     printf("\n");
 }
 
-/* [Phím 4] Truyền thử từ "hust" và cho phép gõ chuỗi bất kỳ từ bàn phím */
-static void run_string_demo(void)
+static void cmd_string_demo(app_ctrl_t *app)
 {
-    comm_stats_t check_st;
-    comm_get_stats(&check_st);
-    if (!check_st.link_connected) {
-        printf("\n[LOI] Chua cam day GPIO! Vui long cam day truoc khi test truyen chuoi.\n\n");
+    app_cancel_pending(app);
+
+    comm_stats_t st;
+    comm_get_stats(&st);
+    if (!st.link_connected) {
+        printf("[LOI] Chua cam day GPIO!\n");
         return;
     }
 
-    const char *word = "hust";
-    size_t rx_len = 0;
-
+    size_t rlen = 0;
     comm_reset_stats();
     int64_t t0 = esp_timer_get_time();
-    if (comm_send_message((const uint8_t *)word, 4, 2000) == ESP_OK &&
-        comm_recv_message(s_rx_buf, sizeof(s_rx_buf) - 1, &rx_len, 2000) == ESP_OK) {
-        int64_t e2e_us = esp_timer_get_time() - t0;
-        s_rx_buf[rx_len] = '\0';
-        comm_stats_t st;
+
+    if (comm_send_message((const uint8_t *)"hust", 4, 2000) == ESP_OK &&
+        comm_recv_message(app->rx_buf, sizeof(app->rx_buf) - 1, &rlen, 2000) == ESP_OK) {
+        app->rx_buf[rlen] = '\0';
         comm_get_stats(&st);
-        printf("\n[TEST \"hust\"] Tx Core 1 gui \"hust\" -> Rx Core 0 nhan: \"%s\" (%u B | Day: %lu us | Toan cuc: %ld us)\n",
-               (char *)s_rx_buf, (unsigned)rx_len,
-               (unsigned long)st.total_active_time_us, (long)e2e_us);
+
+        printf("\n[TEST] Gui \"hust\" -> Nhan: \"%s\" (%u B | PHY: %lu us | Tong: %ld us)\n",
+               (char *)app->rx_buf,
+               (unsigned)rlen,
+               (unsigned long)st.total_active_time_us,
+               (long)(esp_timer_get_time() - t0));
     }
 
-    printf("Go chuoi bat ky roi nhan ENTER de truyen thu (hoac ENTER trong de bo qua): ");
+    printf("Nhap chuoi bat ky (ENTER de gui, bo trong de thoat): ");
     fflush(stdout);
 
-    char line[256];
-    size_t len = 0;
-    int64_t deadline = esp_timer_get_time() + 12000000LL;
-    while (esp_timer_get_time() < deadline) {
+    char    line[256];
+    size_t  len = 0;
+    int64_t dl  = esp_timer_get_time() + 12000000LL;
+
+    while (esp_timer_get_time() < dl) {
         int c = getchar();
-        if (c == EOF) { vTaskDelay(pdMS_TO_TICKS(15)); continue; }
-        deadline = esp_timer_get_time() + 15000000LL;
-        if (c == '\r' || c == '\n') { printf("\n"); break; }
+        if (c == EOF) {
+            vTaskDelay(pdMS_TO_TICKS(15));
+            continue;
+        }
+
+        dl = esp_timer_get_time() + 15000000LL;
+        if (c == '\r' || c == '\n') {
+            printf("\n");
+            break;
+        }
+
         if ((c == 0x08 || c == 0x7F) && len > 0) {
             len--;
             printf("\b \b");
@@ -158,115 +221,124 @@ static void run_string_demo(void)
         }
     }
 
-    if (len > 0) {
-        comm_reset_stats();
-        if (comm_send_message((const uint8_t *)line, len, 2000) == ESP_OK &&
-            comm_recv_message(s_rx_buf, sizeof(s_rx_buf) - 1, &rx_len, 2000) == ESP_OK) {
-            s_rx_buf[rx_len] = '\0';
-            printf("-> Ket qua Rx nhan duoc: \"%s\" (Kich thuoc: %u bytes - Khop 100%%!)\n\n",
-                   (char *)s_rx_buf, (unsigned)rx_len);
-        }
+    if (len > 0 &&
+        comm_send_message((const uint8_t *)line, len, 2000) == ESP_OK &&
+        comm_recv_message(app->rx_buf, sizeof(app->rx_buf) - 1, &rlen, 2000) == ESP_OK) {
+        app->rx_buf[rlen] = '\0';
+        printf("-> Rx nhan: \"%s\" (%u bytes - Khop 100%%!)\n\n",
+               (char *)app->rx_buf,
+               (unsigned)rlen);
     }
 }
 
-/* Dọn gói Live Demo đang dở (nếu có) trước khi chạy lệnh Menu khác */
-static void finish_or_cancel_live_packet(bool *io_waiting_rx)
+static void cmd_auto_mode(app_ctrl_t *app)
 {
-    if (!(*io_waiting_rx)) return;
-    size_t rx_len = 0;
-    if (comm_recv_message(s_rx_buf, sizeof(s_rx_buf), &rx_len, 120) != ESP_OK) {
-        comm_clear_queues();
-    }
-    *io_waiting_rx = false;
+    (void)app;
+    comm_set_auto_adapt(true, 0);
+    printf("[MODE] AUTO-ADAPTIVE\n");
 }
 
+static void cmd_lock_mode(app_ctrl_t *app)
+{
+    app->locked_prof = (app->locked_prof + 1) % NUM_PROFILES;
+    comm_set_auto_adapt(false, app->locked_prof);
+    printf("[MODE] KHOA P%u (%s)\n", app->locked_prof, g_profiles[app->locked_prof].name);
+}
+
+static void cmd_show_help(app_ctrl_t *app);
+
+static const cmd_entry_t s_commands[] = {
+    { '1', "Bat/Tat truyen lien tuc (Live Demo)",       cmd_toggle_live   },
+    { '2', "Do lai day & In bang 5 muc Profile",        cmd_scan_profiles },
+    { '3', "Benchmark Bao Cao (Wall & PHY Goodput)",    cmd_benchmark     },
+    { '4', "Truyen thu \"hust\" & Go chuoi tu ban phim", cmd_string_demo   },
+    { 'a', "Bat Tu Thich Nghi (Auto-Adaptive)",         cmd_auto_mode     },
+    { 'p', "Khoa cung Profile de doi chung",            cmd_lock_mode     },
+    { 'h', "Hien thi bang Menu huong dan",              cmd_show_help     },
+};
+
+static void cmd_show_help(app_ctrl_t *app)
+{
+    (void)app;
+    printf("\n=== ESP32 2-WIRE GPIO [CLK: 18<->19 | DATA: 21<->22] ===\n");
+    for (size_t i = 0; i < sizeof(s_commands) / sizeof(s_commands[0]); i++) {
+        printf(" [%c] %s\n", s_commands[i].key, s_commands[i].desc);
+    }
+    printf("\n");
+}
+
+/* ============================================================================
+ * 3. VÒNG LẶP CHÍNH APP_MAIN
+ * ============================================================================ */
 void app_main(void)
 {
-    /* Đọc bàn phím không chặn để vừa chạy Live Demo vừa bấm phím menu mượt mà */
-    int flags = fcntl(fileno(stdin), F_GETFL, 0);
-    if (flags >= 0) fcntl(fileno(stdin), F_SETFL, flags | O_NONBLOCK);
+    int fl = fcntl(fileno(stdin), F_GETFL, 0);
+    if (fl >= 0) {
+        fcntl(fileno(stdin), F_SETFL, fl | O_NONBLOCK);
+    }
 
     comm_start();
     vTaskDelay(pdMS_TO_TICKS(600));
 
-    print_menu();
+    cmd_show_help(&s_app);
     print_profile_table();
 
-    bool     live_demo   = true;
-    bool     waiting_rx  = false;
-    uint32_t packet_seq  = 0;
-    uint32_t verified_ok = 0;
-    uint32_t verify_err  = 0;
-    uint8_t  locked_prof = 0;
-    int64_t  last_print  = esp_timer_get_time();
+    int64_t last_log = esp_timer_get_time();
 
     for (;;) {
-        int key = getchar();
-        if (key == '1') {
-            live_demo = !live_demo;
-            if (!live_demo) finish_or_cancel_live_packet(&waiting_rx);
-            printf("\n[MENU] Truyen lien tuc: %s\n", live_demo ? "BAT" : "TAM DUNG");
-        } else if (key == '2') {
-            finish_or_cancel_live_packet(&waiting_rx);
-            comm_trigger_retrain();
-            vTaskDelay(pdMS_TO_TICKS(500));
-            print_profile_table();
-        } else if (key == '3') {
-            finish_or_cancel_live_packet(&waiting_rx);
-            run_report_benchmark();
-        } else if (key == '4') {
-            finish_or_cancel_live_packet(&waiting_rx);
-            run_string_demo();
-        } else if (key == 'a' || key == 'A') {
-            comm_set_auto_adapt(true, 0);
-            printf("\n[MENU] Da bat AUTO-ADAPTIVE (Tu dong thich nghi).\n");
-        } else if (key == 'p' || key == 'P') {
-            locked_prof = (locked_prof + 1) % NUM_PROFILES;
-            comm_set_auto_adapt(false, locked_prof);
-            printf("\n[MENU] Da khoa cung muc toc do P%u (%s).\n", locked_prof, g_profiles[locked_prof].name);
-        } else if (key == 'h' || key == 'H') {
-            print_menu();
+        int ch = getchar();
+        if (ch != EOF) {
+            char key = (char)tolower(ch);
+            for (size_t i = 0; i < sizeof(s_commands) / sizeof(s_commands[0]); i++) {
+                if (s_commands[i].key == key) {
+                    s_commands[i].handler(&s_app);
+                    break;
+                }
+            }
         }
 
-        /* Chế độ truyền liên tục KHÔNG CHẶN BÀN PHÍM (kể cả khi đang rút hẳn dây ra ngoài!) */
-        if (live_demo) {
-            comm_stats_t st;
-            comm_get_stats(&st);
+        if (!s_app.live) {
+            vTaskDelay(pdMS_TO_TICKS(30));
+            continue;
+        }
 
-            if (!waiting_rx) {
-                if (st.link_connected) {
-                    fill_test_binary(s_tx_buf, 2048, packet_seq);
-                    if (comm_send_message(s_tx_buf, 2048, 50) == ESP_OK) {
-                        waiting_rx = true;
-                    }
-                } else {
-                    vTaskDelay(pdMS_TO_TICKS(30));
+        comm_stats_t st;
+        comm_get_stats(&st);
+
+        if (!s_app.waiting_rx) {
+            if (st.link_connected) {
+                fill_binary(s_app.tx_buf, 2048, s_app.seq);
+                if (comm_send_message(s_app.tx_buf, 2048, 50) == ESP_OK) {
+                    s_app.waiting_rx = true;
                 }
             } else {
-                /* Mỗi vòng chỉ chờ tối đa 30 ms rồi thoát ra quét bàn phím getchar() ngay */
-                size_t rx_len = 0;
-                if (comm_recv_message(s_rx_buf, sizeof(s_rx_buf), &rx_len, 30) == ESP_OK) {
-                    if (rx_len == 2048 && memcmp(s_tx_buf, s_rx_buf, 2048) == 0) verified_ok++;
-                    else verify_err++;
-                    packet_seq++;
-                    waiting_rx = false;
-                }
-            }
-
-            if (esp_timer_get_time() - last_print >= 1500000LL) {
-                last_print = esp_timer_get_time();
-                comm_get_stats(&st);
-                printf("[LIVE] %-10s | %s %-13s | Goodput: %4lu kbps | Goi dung: %lu | Loi: %lu | KhoiPhuc: %lu\n",
-                       st.link_connected ? "DANG_CHAY" : "MAT_DAY!",
-                       st.auto_adapt ? "AUTO" : "KHOA",
-                       g_profiles[st.current_profile].name,
-                       (unsigned long)st.current_goodput_kbps,
-                       (unsigned long)verified_ok,
-                       (unsigned long)verify_err,
-                       (unsigned long)st.reconnect_count);
+                vTaskDelay(pdMS_TO_TICKS(30));
             }
         } else {
-            vTaskDelay(pdMS_TO_TICKS(30));
+            size_t rlen = 0;
+            if (comm_recv_message(s_app.rx_buf, sizeof(s_app.rx_buf), &rlen, 30) == ESP_OK) {
+                if (rlen == 2048 && memcmp(s_app.tx_buf, s_app.rx_buf, 2048) == 0) {
+                    s_app.ok_cnt++;
+                } else {
+                    s_app.err_cnt++;
+                }
+                s_app.seq++;
+                s_app.waiting_rx = false;
+            }
+        }
+
+        if (esp_timer_get_time() - last_log >= 1500000LL) {
+            last_log = esp_timer_get_time();
+            comm_get_stats(&st);
+
+            printf("[LIVE] %-9s | %s %-13s | %4lu kbps | OK:%lu Err:%lu Reconn:%lu\n",
+                   st.link_connected ? "DANG_CHAY" : "MAT_DAY!",
+                   st.auto_adapt ? "AUTO" : "KHOA",
+                   g_profiles[st.current_profile].name,
+                   (unsigned long)st.current_goodput_kbps,
+                   (unsigned long)s_app.ok_cnt,
+                   (unsigned long)s_app.err_cnt,
+                   (unsigned long)st.reconnect_count);
         }
     }
 }

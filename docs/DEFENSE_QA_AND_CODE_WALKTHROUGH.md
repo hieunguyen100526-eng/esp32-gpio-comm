@@ -1,94 +1,91 @@
-# Cẩm Nang Ôn Tập Bảo Vệ: Giải Thích Chi Tiết 4 File Code & Câu Hỏi Vấn Đáp
+# Cẩm Nang Ôn Tập Bảo Vệ: Giải Thích Code OOP + DSA & 10 Câu Hỏi Vấn Đáp
 
-Tài liệu này khớp **100% với bản code rút gọn 4 file** trong `C:\esp32_gpio_comm\main`, giúp nhóm nắm chắc từng dòng code khi bảo vệ trực tiếp.
-
----
-
-## Phần 1: Giải Thích Nhanh 4 File Code Cốt Lõi
-
-Toàn bộ dự án chỉ có **4 file**, phân vai cực kỳ rõ ràng:
-
-1. **`main/gpio_comm.h`**: Khai báo 4 chân GPIO (`18->19` cho `CLK`, `21<->22` cho `DATA`), bảng 5 mức tốc độ `P0..P4`, và khuôn mẫu khung Header 8 byte (`frame_header_t`).
-2. **`main/gpio_phy.c`**: Tầng Vật lý — đọc/ghi trực tiếp thanh ghi `GPIO.out_w1ts`, `GPIO.out_w1tc`, `GPIO.in`, gửi/nhận từng byte theo chuẩn **DDR** (2 bit / 1 chu kỳ xung nhịp), bắt tay `RTS/CTS` và gửi/đọc `1-Byte ACK`.
-3. **`main/gpio_link.c`**: Tầng Liên kết & Thích nghi — tạo `rx_task` (Core 0) và `tx_task` (Core 1) truyền dữ liệu qua `FreeRTOS Queue`, hàm `tx_run_link_training()` tự đo dây chọn tốc độ `P0..P4`, tự gửi lại khi lỗi (**Stop-and-Wait ARQ**) và tự khôi phục khi rút/cắm dây.
-4. **`main/main.c`**: Giao diện Menu 4 phím bấm để Demo trực tiếp và xuất bảng đo **Goodput** làm báo cáo.
+Tài liệu này khớp **100% với bản code tối ưu theo hướng OOP + DSA** trong `C:\esp32_gpio_comm\main`, giúp cả nhóm nắm chắc từng dòng code và điểm nhấn giải thuật khi bảo vệ trực tiếp.
 
 ---
 
-### Giải Phẫu 4 Đoạn Code Quan Trọng Nhất Khi Giảng Viên Hỏi Vào Code
+## Phần 1: Tổng Quan 4 Đối Tượng OOP & 3 Giải Thuật DSA Trong Code
 
-#### 1. Thao tác thanh ghi trực tiếp siêu gọn (`gpio_phy.c`)
+### A. 4 Đối Tượng Đóng Gói (`struct` + con trỏ `->`, không có biến toàn cục rời rạc)
+1. **`phy_port_t`** (`s_tx_port` và `s_rx_port` trong `gpio_phy.c`): Đóng gói cặp chân `clk_pin`, `data_pin`, `clk_mask`, `data_mask` và spinlock `mux` riêng của từng phía.
+2. **`tx_node_t`** (`s_tx` trong `gpio_link.c` — chạy trên **Core 1**): Đóng gói hàng đợi gửi `queue`, thống kê `stats`, số thứ tự `data_seq / ctrl_seq`, và thanh ghi cửa sổ trượt `err_window`.
+3. **`rx_node_t`** (`s_rx` trong `gpio_link.c` — chạy trên **Core 0**): Đóng gói hàng đợi nhận `queue`, cấu hình `profile`, lọc trùng `last_seq` và trạng thái ghép mảnh `reasm_total`.
+4. **`app_ctrl_t`** (`s_app` trong `main.c`): Đóng gói trạng thái giao diện Demo và bộ đệm kiểm chứng dữ liệu.
+
+---
+
+### B. Giải Phẫu 4 Đoạn Code Đắt Giá Nhất Khi Giảng Viên Hỏi Vào Code
+
+#### 1. Thao tác thanh ghi trực tiếp & Lọc đa số 3 mẫu trên đối tượng `phy_port_t` (`gpio_phy.c`)
 ```c
-static inline void tx_set_clk(int level)  { if (level) GPIO.out_w1ts = TX_CLK_MASK;  else GPIO.out_w1tc = TX_CLK_MASK; }
-static inline void tx_set_data(int level) { if (level) GPIO.out_w1ts = TX_DATA_MASK; else GPIO.out_w1tc = TX_DATA_MASK; }
-static inline int  rx_get_clk(void)       { return (GPIO.in & RX_CLK_MASK) ? 1 : 0; }
-static inline int  rx_get_data(void)      { return (GPIO.in & RX_DATA_MASK) ? 1 : 0; }
-```
-- **Giải thích**: Ghi bit `1` vào `GPIO.out_w1ts` (*Write 1 To Set*) bật chân lên `3.3V` ngay trong ~2 chu kỳ CPU; ghi vào `GPIO.out_w1tc` (*Write 1 To Clear*) hạ chân xuống `0V`. Nhanh gấp ~8–10 lần gọi hàm `gpio_set_level()`.
-- Đổi chiều dây `DATA` giữa Phát và Thu chỉ tốn 1 lệnh: `GPIO.enable_w1ts = MASK` (bật Output) và `GPIO.enable_w1tc = MASK` (tắt Output về Input `Hi-Z` an toàn điện).
+static inline int  pin_read(uint32_t mask)           { return (GPIO.in & mask) ? 1 : 0; }
+static inline void pin_write(uint32_t mask, int val) { if (val) GPIO.out_w1ts = mask; else GPIO.out_w1tc = mask; }
+static inline void data_dir_out(const phy_port_t *p) { GPIO.enable_w1ts = p->data_mask; }
+static inline void data_dir_in(const phy_port_t *p)  { GPIO.out_w1ts = p->data_mask; delay_cycles(6); GPIO.enable_w1tc = p->data_mask; }
 
-#### 2. Vòng lặp truyền 1 Byte bằng DDR (`send_bytes_ddr` trong `gpio_phy.c`)
-```c
-for (int bit = 0; bit < 8; bit += 2) {
-    /* Gửi bit chẵn (0, 2, 4, 6) ở sườn lên CLK = 1 */
-    tx_set_data((b >> bit) & 1);
-    delay_cycles(setup_cyc);
-    tx_set_clk(1);
-    delay_cycles(hold_cyc);
-
-    /* Gửi bit lẻ (1, 3, 5, 7) ở sườn xuống CLK = 0 */
-    tx_set_data((b >> (bit + 1)) & 1);
-    delay_cycles(setup_cyc);
-    tx_set_clk(0);
-    delay_cycles(hold_cyc);
+static inline int pin_read_majority3(uint32_t mask) {
+    int sum = pin_read(mask); delay_cycles(20);
+    sum    += pin_read(mask); delay_cycles(20);
+    sum    += pin_read(mask);
+    return (sum >= 2) ? 1 : 0;
 }
 ```
-- **Giải thích**: Mỗi vòng lặp đi bước nhảy `bit += 2`, truyền được **2 bit chỉ với 1 lần lên và 1 lần xuống của dây `CLK`** (**Double Data Rate - DDR**). Nhờ đó 1 byte (8 bit) chỉ tốn đúng **4 xung `CLK`**, tăng gấp đôi tốc độ truyền trên cùng một sợi dây.
+- **Giải thích**: Ghi thẳng thanh ghi `GPIO.out_w1ts` / `GPIO.out_w1tc` chỉ mất ~2 chu kỳ CPU (nhanh gấp ~8–10 lần `gpio_set_level()`). Khi `filter_noise = true` trên dây dài (`P0..P2`), cả dây `CLK`, dây `DATA` và byte phản hồi `ACK` đều lấy 3 mẫu cách nhau `20 chu kỳ (~83 ns)` lấy đa số `>= 2/3` để triệt tiêu gai dội sóng (ringing).
 
-#### 3. Lọc nhiễu đa số 3 mẫu trên cả `CLK` và `DATA` cho dây dài (`gpio_phy.c`)
+#### 2. Truyền DDR 2 bit trên mỗi chu kỳ xung nhịp (`port_send_ddr` trong `gpio_phy.c`)
 ```c
-/* Lọc DATA: Lấy 3 mẫu cách nhau 20 chu kỳ (~83 ns) bầu chọn đa số >= 2/3 */
-int d0 = rx_get_data(); delay_cycles(20);
-int d1 = rx_get_data(); delay_cycles(20);
-int d2 = rx_get_data();
-return (d0 + d1 + d2 >= 2) ? 1 : 0;
-
-/* Lọc sườn CLK trong rx_wait_clk(): Chờ 16 chu kỳ qua vùng dội sóng (ringing) rồi lấy 3 mẫu đa số */
-delay_cycles(16);
-int c0 = (rx_get_clk() == target_level); delay_cycles(12);
-int c1 = (rx_get_clk() == target_level); delay_cycles(12);
-int c2 = (rx_get_clk() == target_level);
-if (c0 + c1 + c2 >= 2) return true;
+for (int bit = 0; bit < 8; bit += 2) {
+    pin_write(p->data_mask, (b >> bit) & 1);       delay_cycles(sc);
+    pin_write(p->clk_mask, 1);                     delay_cycles(hc); // Sườn lên: chốt bit chẵn
+    pin_write(p->data_mask, (b >> (bit + 1)) & 1); delay_cycles(sc);
+    pin_write(p->clk_mask, 0);                     delay_cycles(hc); // Sườn xuống: chốt bit lẻ
+}
 ```
-- **Giải thích**: Ở các mức cấu hình dây dài (`P0, P1, P2`), `filter_noise = true` được áp dụng đồng bộ cho **cả khung dữ liệu lẫn byte phản hồi `ACK`** (và tốc độ xung `ACK` cũng tự giãn chậm theo `setup + hold` của Profile). Nếu có gai nhiễu dội sóng ngắn trên dây dài, bộ biểu quyết đa số 3 mẫu lọc sạch hoàn toàn. Ở dây ngắn (`P3, P4`), `filter_noise = false` nên chỉ đọc 1 lần để đạt tốc độ cao **~2.5 – 3.3 Mbps**.
+- **Giải thích**: Chuẩn **DDR (Double Data Rate)** gửi bit chẵn ở sườn lên và bit lẻ ở sườn xuống của `CLK` $\rightarrow$ 1 byte (8 bit) chỉ tốn đúng 4 chu kỳ xung `CLK`, giúp nhân đôi tốc độ truyền trên cùng băng thông dây dẫn (~3.2 Mbps ở `P4`).
 
-#### 4. Tự động đo dây & thích nghi (`tx_run_link_training` & `tx_task` trong `gpio_link.c`)
-- **Khi mới bật nguồn hoặc vừa cắm dây lại**: `tx_run_link_training()` thử lần lượt từ `P0` (chậm nhất ~200 kbps) lên `P4` (nhanh nhất ~3.3 Mbps), mỗi mức bắn thử 4 khung mẫu `0xAA, 0x55, 0x01, 0xFE`. Mức cao nhất đạt **4/4 khung đúng CRC-32** sẽ được chọn làm tốc độ chạy chính thức.
-- **Khi đang truyền dữ liệu**:
-  - Nếu bị nhiễu gây **2 lỗi liên tiếp** (`consecutive_errors >= 2`): Tự động **lùi 1 bậc tốc độ** (`current_profile - 1`).
-  - Nếu đường dây tốt **120 khung liên tiếp không lỗi** (`consecutive_ok >= 120`): Tự động **tăng lại 1 bậc tốc độ**.
+#### 3. Giải thuật DSA #1: Tìm kiếm nhị phân `Binary Search O(log N)` khi dò dây (`tx_train_channel` trong `gpio_link.c`)
+```c
+int low = 1, high = (int)NUM_PROFILES - 1;
+while (low <= high) {
+    uint8_t mid = (uint8_t)((low + high) / 2);
+    if (tx_probe_profile(tx, mid, test_buf, &kbps[mid])) {
+        res[mid] = PROBE_PASS; best = mid; low = (int)mid + 1; // Đạt -> tìm nửa nhanh hơn
+    } else {
+        res[mid] = PROBE_FAIL; high = (int)mid - 1;            // Lỗi -> lùi về nửa chậm hơn
+    }
+}
+```
+- **Giải thích**: Vì 5 mức `P0..P4` xếp tăng dần theo tốc độ, khả năng truyền của sợi dây có tính chất **đơn điệu** (`PASS, PASS, FAIL, FAIL...`). Khi cắm dây lại, dùng **Binary Search** giúp cắt bỏ ngay nửa cấu hình quá cao bị lỗi mà không phải chờ timeout tuần tự từng mức, rút ngắn ~50% thời gian tự khôi phục!
+
+#### 4. Giải thuật DSA #2: Cửa sổ trượt nhị phân `O(1)` (`tx_adapt_online` trong `gpio_link.c`)
+```c
+tx->err_window = (uint16_t)((tx->err_window << 1) | (frame_ok ? 0U : 1U));
+bool two_in_row  = ((tx->err_window & 0x03U) == 0x03U);
+bool high_win_er = (__builtin_popcount(tx->err_window) >= 3);
+```
+- **Giải thích**: Dùng đúng 1 biến 16-bit làm hàng đợi trượt lưu kết quả 16 khung gần nhất (`1 = lỗi, 0 = sạch`). Không tốn vòng lặp `for`: phép `& 0x03` bắt ngay **2 lỗi liên tiếp**, còn `__builtin_popcount` đếm tổng bit `1` trong **1 chu kỳ lệnh CPU (`O(1)`)** để bắt cả trường hợp **nhiễu chập chờn xen kẽ** (`>= 3` lỗi trong 16 khung) và tự động hạ tốc độ ngay lập tức!
 
 ---
 
-## Phần 2: 10 Câu Hỏi Phản Biện Trọng Tâm Khi Bảo Vệ
+## Phần 2: 10 Câu Hỏi Vấn Đáp Trọng Tâm Khi Bảo Vệ
 
 1. **Làm sao chứng minh dữ liệu đi qua 2 dây GPIO thật chứ không đi qua RAM chung giữa 2 Task?**
-   - Rút 1 trong 2 dây khi đang chạy Live Demo $\rightarrow$ hệ thống báo `MAT_DAY!` và dừng truyền ngay; cắm lại $\rightarrow$ tự đo dây và truyền tiếp. Trong code, `s_tx_queue` chỉ nối `App -> Tx Task (Core 1)` và `s_rx_queue` chỉ nối `Rx Task (Core 0) -> App`, hai Task hoàn toàn không đọc chung biến dữ liệu nào.
-2. **Tại sao không bị ngắt hệ điều hành FreeRTOS làm trễ nhịp xung khi chạy ở tốc độ vài Mbps?**
-   - Trước mỗi khung tin có bước bắt tay `RTS (CLK=1) -> CTS (DATA=0)`. Ngay khi bắt tay xong, cả 2 nhân gọi `portENTER_CRITICAL` che ngắt cục bộ trong vài trăm micro-giây để bắn trọn khung tin trong `IRAM_ATTR` với độ trễ bằng 0, gửi xong mở ngắt ngay và nhường CPU (`vTaskDelay(1)`) mỗi 40 khung để không bao giờ bị lỗi Watchdog.
-3. **Nếu rút dây đúng lúc đang truyền dở khung tin thì vòng lặp `while` chờ xung có bị treo chết không?**
-   - Không! Mọi vòng lặp chờ trong `gpio_phy.c` đều có biến đếm giới hạn (`if (--limit == 0) return false;` hoặc kiểm tra `esp_cpu_get_cycle_count()`). Mất xung quá ~100 µs là tự thoát an toàn, mở ngắt và chuyển sang chế độ dò dây cắm lại.
-4. **Dây `DATA` truyền 2 chiều không có điện trở bảo vệ ngoài, làm sao tránh chập mạch khi 2 đầu cùng phát?**
-   - Trạng thái mặc định của cả `GPIO 21` và `GPIO 22` đều là **Input (`enable_w1tc`)** có `Pull-up` nội. Chỉ đúng 1 bên được bật Output tại một thời điểm theo trình tự bắt tay chặt chẽ và có khoảng nghỉ bảo vệ `2 µs` trước khi đổi chiều.
+   - Rút 1 trong 2 dây khi đang chạy Live Demo $\rightarrow$ hệ thống báo `MAT_DAY!` và dừng nhận ngay; cắm lại $\rightarrow$ tự đo dây bằng Binary Search và chạy tiếp. Trong code, `s_tx` (`s_tx_port`: chân 18, 21) và `s_rx` (`s_rx_port`: chân 19, 22) là hai đối tượng tách biệt truyền qua 2 Queue độc lập.
+2. **Tại sao không bị ngắt hệ điều hành FreeRTOS làm lỡ cạnh xung nhịp ở tốc độ > 3 Mbps?**
+   - Nhờ bắt tay `RTS (CLK=1) -> CTS (DATA=0)` trước mỗi khung. Ngay sau bắt tay, mỗi nhân gọi `portENTER_CRITICAL(&p->mux)` khóa ngắt cục bộ trong vài trăm µs để truyền khung từ `IRAM_ATTR`, xong mở ngắt ngay và nhường CPU `vTaskDelay(1)` mỗi 40 khung để nuôi Task Watchdog.
+3. **Nếu rút dây đúng lúc đang truyền giữa khung thì vòng lặp chờ xung có bị treo chết không?**
+   - Không! Mọi vòng chờ trong `gpio_phy.c` đều có bộ đếm giới hạn (`lim = 25000` hoặc `esp_cpu_get_cycle_count()`). Quá ~100–140 µs không có xung là tự thoát, mở ngắt và chuyển sang dò dây cắm lại.
+4. **Nếu 8 byte Header bị nhiễu sai CRC-8 thì bên `Rx` xử lý thế nào để không xung đột điện với `Tx` đang phát Payload?**
+   - `Rx` gọi `port_wait_bus_idle(p)`: giữ chân `DATA` ở chế độ **Input** và đợi tới khi dây `CLK` nằm yên ở mức `0` đủ `180 µs` (hoặc sang xung `RTS` mới giữ mức `1` trên `40 µs`), đảm bảo 100% `Tx` đã phát xong phần Payload còn lại rồi mới quay lại chờ khung mới.
 5. **Truyền dữ liệu nhị phân có byte trùng với `FRAME_MAGIC_BYTE (0xA5)` hoặc `0x00`, `0xFF` có bị nhầm không?**
-   - Không! Vì giao thức đóng khung theo **số lượng byte chính xác (`payload_len`)** nằm trong Header (được bảo vệ riêng bằng `CRC-8`), không dùng ký tự kết thúc chuỗi, nên truyền được mọi dữ liệu nhị phân bất kỳ.
+   - Không! Ranh giới khung được xác định bằng trường độ dài `payload_len` trong Header (được bảo vệ riêng bằng `CRC-8`), hoàn toàn trong suốt với mọi giá trị byte `0x00..0xFF`.
 6. **Tại sao dây dài lại gây lỗi ở tốc độ cao và hệ thống thích nghi bằng những tham số nào?**
-   - Dây dài có tụ ký sinh lớn (làm tù sườn xung RC) và phản xạ sóng ở đầu dây hở (gây rung cạnh xung `CLK`). Hệ thống thích nghi đồng thời **4 tham số**: (1) Tăng chu kỳ `setup/hold`, (2) Bật lọc nhiễu 3 mẫu `filter_noise`, (3) Giảm dòng lái xuống `GPIO_DRIVE_CAP_1` (~70 Ω đóng vai trò điện trở phối hợp nguồn chống dội sóng), và (4) Giảm kích thước khung `mtu_bytes` từ `512 B` xuống `64–128 B`.
-7. **Tại sao mã phản hồi ACK lại chọn giá trị `0x5A` và `0xA5` thay vì `0x00` hay `0xFF`?**
-   - Khi dây `DATA` bị đứt, điện trở `Pull-up` kéo dây lên toàn bit 1 (`0xFF`); khi dây chạm đất sẽ đọc ra toàn bit 0 (`0x00`). Chọn `ACK_CODE_OK = 0x5A` (`01011010`) có các bit `0` và `1` xen kẽ giúp không bao giờ nhận nhầm dây đứt thành báo nhận thành công!
-8. **Nếu gói ACK bị nhiễu làm `Tx` tưởng lỗi nên gửi lại khung cũ, bên `Rx` có bị nhận trùng 2 lần không?**
-   - Không! Mỗi khung có số thứ tự `seq_num`. Bên `Rx` lưu `s_rx_last_seq`; nếu thấy `hdr.seq_num == s_rx_last_seq` thì vẫn gửi trả `ACK_OK` cho `Tx` yên tâm nhưng tự bỏ qua không đẩy trùng vào hàng đợi ứng dụng.
-9. **Goodput được tính trong code như thế nào?**
-   - Chỉ tính trên **số bit dữ liệu hữu ích thực chất của người dùng đã truyền thành công** (không tính 8 byte Header, 4 byte CRC-32, byte ACK hay các khung gửi lại) chia cho thời gian truyền thực tế.
+   - Dây dài có tụ ký sinh lớn (làm tù sườn xung RC) và phản xạ sóng ở đầu hở (gây rung cạnh xung ringing). Hệ thống thích nghi đồng bộ **4 chiều**: (1) Giãn `setup/hold` (và giãn luôn chu kỳ xung đọc `ACK`), (2) Bật lọc bầu chọn đa số 3 mẫu `pin_read_majority3` trên cả `CLK`, `DATA` và `ACK`, (3) Hạ dòng lái xuống `GPIO_DRIVE_CAP_1` (~70 Ω phối hợp trở kháng nguồn chống dội sóng), (4) Thu nhỏ `MTU` xuống `64–128 B`.
+7. **Tại sao dùng `Binary Search` và `Bitwise Sliding Window` tốt hơn cách đếm tuần tự thông thường?**
+   - `Binary Search O(log N)` giúp khi thay dây dài không phải thử tuần tự qua mọi mức tốc độ cao bị lỗi, giảm một nửa thời gian khôi phục. `Bitwise Sliding Window O(1)` bắt được cả lỗi rải rác xen kẽ (ví dụ cứ 1 khung được lại 1 khung lỗi) mà biến đếm lỗi liên tiếp đơn thuần không bắt được.
+8. **Tại sao tách riêng `tx->data_seq` và `tx->ctrl_seq`?**
+   - Để khi mạch rỗi gửi hàng trăm khung `PING` kiểm tra dây, số thứ tự `data_seq` không bị tăng và tràn vòng 256 trùng với `rx->last_seq`, tránh lỗi bỏ sót gói dữ liệu mới.
+9. **Sự khác nhau giữa `Wall Goodput` và `PHY Goodput` trong bảng Benchmark phím `[3]` là gì?**
+   - `PHY Goodput` đo tốc độ dữ liệu hữu ích chia cho tổng thời gian đường dây vật lý bận (gồm cả `RTS/CTS`, truyền khung, `ACK` và các lần `Retry`). `Wall Goodput` đo tổng thời gian thực toàn hệ thống từ lúc ứng dụng gửi qua `FreeRTOS Queue` đến khi `memcmp()` xong ở đầu thu.
 10. **Làm sao kiểm chứng không vi phạm quy định cấm UART, SPI, I2C, I2S?**
-    - Kiểm tra `main/CMakeLists.txt`: dự án chỉ liên kết `esp_driver_gpio`, `esp_timer`, `esp_hw_support`, `soc`, `hal`, `esp_rom` — hoàn toàn không có bất kỳ thư viện ngoại vi truyền thông nào.
+    - Trong `main/CMakeLists.txt`, dự án chỉ liên kết `esp_driver_gpio`, `esp_timer`, `esp_hw_support`, `soc`, `hal`, `esp_rom` — hoàn toàn không liên kết bất kỳ thư viện ngoại vi truyền thông chuyên dụng nào.
